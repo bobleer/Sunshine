@@ -58,7 +58,7 @@ jobs:
 
       - name: Install headless macOS dependencies (no Qt/ICU/WebUI)
         run: |
-          brew install --force \
+          brew install \
             boost \
             cmake \
             pkgconf \
@@ -89,16 +89,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p stage out
+          strip -x build/Sunshine.app/Contents/MacOS/Sunshine
           DESTDIR="$PWD/stage" cmake --install build --prefix / --component Runtime
 
           APP="$PWD/stage/Sunshine.app"
           rm -f "$APP/Contents/Resources/sunshine.icns"
           rm -rf "$APP/Contents/Resources/assets/web" "$APP/Contents/PlugIns"
-
-          strip -x "$APP/Contents/MacOS/Sunshine"
-          if [ -d "$APP/Contents/Frameworks" ]; then
-            find "$APP/Contents/Frameworks" -name '*.dylib' -exec strip -x {} +
-          fi
 
           codesign --force --deep --sign - "$APP"
           "$APP/Contents/MacOS/Sunshine" --version
