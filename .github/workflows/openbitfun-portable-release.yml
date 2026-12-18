@@ -35,17 +35,9 @@ jobs:
           echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
           echo "release_version=${RELEASE_VER}" >> "$GITHUB_OUTPUT"
 
-  build-macos:
+  build-macos-arm64:
     needs: resolve-tags
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - key: darwin-arm64
-            runner: macos-15
-          - key: darwin-x64
-            runner: macos-15-intel
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: '15.0'
       BRANCH: openbitfun
@@ -107,14 +99,42 @@ jobs:
           fi
           du -sh "$APP"
 
-          ASSET="sunshine-${{ matrix.key }}.tar.gz"
+          ASSET="sunshine-darwin-arm64.tar.gz"
           GZIP=-9 tar -czf "out/${ASSET}" -C "$PWD/stage" Sunshine.app
           shasum -a 256 "out/${ASSET}" | awk '{print $1 "  '"${ASSET}"'"}' > "out/${ASSET}.sha256"
           ls -lh "out/${ASSET}"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sunshine-${{ matrix.key }}
+          name: sunshine-darwin-arm64
+          path: out/*
+
+  package-macos-x64:
+    needs: resolve-tags
+    runs-on: macos-15
+    steps:
+      - name: Package Intel macOS Sunshine bundle from upstream release
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          TAG="v${{ needs.resolve-tags.outputs.release_version }}"
+          DMG="Sunshine-macOS-x86_64.dmg"
+          curl -fL --retry 3 -o "${DMG}" \
+            "https://github.com/LizardByte/Sunshine/releases/download/${TAG}/${DMG}"
+          MNT=$(mktemp -d)
+          hdiutil attach "${DMG}" -nobrowse -readonly -mountpoint "${MNT}"
+          STAGE=$(mktemp -d)
+          ditto "${MNT}/Sunshine.app" "${STAGE}/Sunshine.app"
+          hdiutil detach "${MNT}" -force || true
+          ASSET="sunshine-darwin-x64.tar.gz"
+          GZIP=-9 tar -czf "out/${ASSET}" -C "${STAGE}" Sunshine.app
+          shasum -a 256 "out/${ASSET}" | awk '{print $1 "  '"${ASSET}"'"}' > "out/${ASSET}.sha256"
+          rm -rf "${DMG}" "${MNT}" "${STAGE}"
+          ls -lh "out/${ASSET}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sunshine-darwin-x64
           path: out/*
 
   build-windows:
@@ -333,7 +353,7 @@ jobs:
           path: out/*
 
   publish-release:
-    needs: [resolve-tags, build-macos, build-windows, build-linux]
+    needs: [resolve-tags, build-macos-arm64, package-macos-x64, build-windows, build-linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
