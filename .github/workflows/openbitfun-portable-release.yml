@@ -1,4 +1,4 @@
-name: OpenBitFun Portable Release
+name: OpenBitFun Headless Slim Release
 
 on:
   push:
@@ -6,102 +6,338 @@ on:
       - 'v*-obf.*'
   workflow_dispatch:
     inputs:
-      upstream_tag:
-        description: 'Upstream LizardByte/Sunshine release tag to package'
-        required: true
-        default: 'v2026.914.233613'
-        type: string
       release_tag:
         description: 'Release tag to publish in this fork'
         required: true
-        default: 'v2026.914.233613-obf.1'
+        default: 'v2026.914.233613-obf.2'
         type: string
 
 permissions:
   contents: write
 
-env:
-  UPSTREAM_REPO: LizardByte/Sunshine
-
 jobs:
   resolve-tags:
     runs-on: ubuntu-latest
     outputs:
-      upstream_tag: ${{ steps.tags.outputs.upstream_tag }}
       release_tag: ${{ steps.tags.outputs.release_tag }}
-      upstream_ver: ${{ steps.tags.outputs.upstream_ver }}
+      release_version: ${{ steps.tags.outputs.release_version }}
+      release_commit: ${{ github.sha }}
     steps:
       - id: tags
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             RELEASE_TAG="${{ github.event.inputs.release_tag }}"
-            UPSTREAM_TAG="${{ github.event.inputs.upstream_tag }}"
           else
             RELEASE_TAG="${GITHUB_REF_NAME}"
-            UPSTREAM_TAG="${GITHUB_REF_NAME%%-obf.*}"
           fi
-          UPSTREAM_VER="${UPSTREAM_TAG#v}"
+          UPSTREAM_TAG="${RELEASE_TAG%%-obf.*}"
+          RELEASE_VER="${UPSTREAM_TAG#v}"
           echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
-          echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
-          echo "upstream_ver=${UPSTREAM_VER}" >> "$GITHUB_OUTPUT"
+          echo "release_version=${RELEASE_VER}" >> "$GITHUB_OUTPUT"
 
-  package-macos:
+  build-macos:
     needs: resolve-tags
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - key: darwin-arm64
+            runner: macos-15
+          - key: darwin-x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      BRANCH: openbitfun
+      BUILD_VERSION: ${{ needs.resolve-tags.outputs.release_version }}
+      COMMIT: ${{ needs.resolve-tags.outputs.release_commit }}
     steps:
-      - name: Repackage macOS DMG bundles into portable tar.gz
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install headless macOS dependencies (no Qt/ICU/WebUI)
+        run: |
+          brew install --force \
+            boost \
+            cmake \
+            pkgconf \
+            miniupnpc \
+            openssl@4 \
+            opus
+
+      - name: Configure and build headless Sunshine
         run: |
           set -euo pipefail
-          mkdir -p out
-          TAG="${{ needs.resolve-tags.outputs.upstream_tag }}"
-          for pair in "arm64:darwin-arm64" "x86_64:darwin-x64"; do
-            SRC_ARCH="${pair%%:*}"
-            DST_KEY="${pair##*:}"
-            DMG="Sunshine-macOS-${SRC_ARCH}.dmg"
-            curl -fL --retry 3 -o "${DMG}" \
-              "https://github.com/${UPSTREAM_REPO}/releases/download/${TAG}/${DMG}"
-            MNT=$(mktemp -d)
-            hdiutil attach "${DMG}" -nobrowse -readonly -mountpoint "${MNT}"
-            STAGE=$(mktemp -d)
-            ditto "${MNT}/Sunshine.app" "${STAGE}/Sunshine.app"
-            hdiutil detach "${MNT}" -force || true
-            tar -czf "out/sunshine-${DST_KEY}.tar.gz" -C "${STAGE}" Sunshine.app
-            shasum -a 256 "out/sunshine-${DST_KEY}.tar.gz" | awk '{print $1 "  sunshine-'"${DST_KEY}"'.tar.gz"}' > "out/sunshine-${DST_KEY}.tar.gz.sha256"
-            rm -rf "${DMG}" "${MNT}" "${STAGE}"
-          done
+          cmake \
+            -B build \
+            -S . \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_DOCS=OFF \
+            -DBUILD_TESTS=OFF \
+            -DBUILD_WERROR=OFF \
+            -DSUNSHINE_ENABLE_TRAY=OFF \
+            -DSUNSHINE_BUILD_WEBUI=OFF \
+            -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@4)" \
+            -DOpus_ROOT_DIR="$(brew --prefix opus)" \
+            -DSUNSHINE_PUBLISHER_NAME="OpenBitFun" \
+            -DSUNSHINE_PUBLISHER_WEBSITE="https://github.com/bobleer/Sunshine" \
+            -DSUNSHINE_PUBLISHER_ISSUE_URL="https://github.com/bobleer/Sunshine/issues"
+          cmake --build build --target sunshine -j "$(sysctl -n hw.ncpu)"
+
+      - name: Stage, strip, ad-hoc sign, and package slim Sunshine.app
+        run: |
+          set -euo pipefail
+          mkdir -p stage out
+          DESTDIR="$PWD/stage" cmake --install build --prefix / --component Runtime
+
+          APP="$PWD/stage/Sunshine.app"
+          rm -f "$APP/Contents/Resources/sunshine.icns"
+          rm -rf "$APP/Contents/Resources/assets/web" "$APP/Contents/PlugIns"
+
+          strip -x "$APP/Contents/MacOS/Sunshine"
+          if [ -d "$APP/Contents/Frameworks" ]; then
+            find "$APP/Contents/Frameworks" -name '*.dylib' -exec strip -x {} +
+          fi
+
+          codesign --force --deep --sign - "$APP"
+          "$APP/Contents/MacOS/Sunshine" --version
+
+          echo "=== Linked dylibs ==="
+          otool -L "$APP/Contents/MacOS/Sunshine"
+          if otool -L "$APP/Contents/MacOS/Sunshine" | grep -Ei 'Qt|libicu'; then
+            echo "ERROR: unexpected Qt or ICU linkage in headless build!"
+            exit 1
+          fi
+          du -sh "$APP"
+
+          ASSET="sunshine-${{ matrix.key }}.tar.gz"
+          GZIP=-9 tar -czf "out/${ASSET}" -C "$PWD/stage" Sunshine.app
+          shasum -a 256 "out/${ASSET}" | awk '{print $1 "  '"${ASSET}"'"}' > "out/${ASSET}.sha256"
+          ls -lh "out/${ASSET}"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: sunshine-macos
+          name: sunshine-${{ matrix.key }}
           path: out/*
 
-  package-windows-linux:
+  build-windows:
     needs: resolve-tags
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - key: win32-x64
+            os: windows-2022
+            msystem: ucrt64
+            toolchain: ucrt-x86_64
+          - key: win32-arm64
+            os: windows-11-arm
+            msystem: clangarm64
+            toolchain: clang-aarch64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      BRANCH: openbitfun
+      BUILD_VERSION: ${{ needs.resolve-tags.outputs.release_version }}
+      COMMIT: ${{ needs.resolve-tags.outputs.release_commit }}
     steps:
-      - name: Fetch and normalize Windows lite zips and Linux AppImages
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msystem }}
+          update: true
+          install: zip
+
+      - name: Install headless Windows dependencies (no Qt/docs/WebUI)
+        env:
+          MATRIX_MSYSTEM: ${{ matrix.msystem }}
+          TOOLCHAIN: ${{ matrix.toolchain }}
+        run: |
+          set -euo pipefail
+          deps=(
+            "git"
+            "mingw-w64-${TOOLCHAIN}-boost"
+            "mingw-w64-${TOOLCHAIN}-cmake"
+            "mingw-w64-${TOOLCHAIN}-cppwinrt"
+            "mingw-w64-${TOOLCHAIN}-curl-winssl"
+            "mingw-w64-${TOOLCHAIN}-miniupnpc"
+            "mingw-w64-${TOOLCHAIN}-nlohmann-json"
+            "mingw-w64-${TOOLCHAIN}-onevpl"
+            "mingw-w64-${TOOLCHAIN}-openssl"
+            "mingw-w64-${TOOLCHAIN}-opus"
+            "mingw-w64-${TOOLCHAIN}-toolchain"
+            "mingw-w64-${TOOLCHAIN}-ninja"
+          )
+          if [[ "${MATRIX_MSYSTEM}" == "ucrt64" ]]; then
+            deps+=("mingw-w64-${TOOLCHAIN}-MinHook")
+          fi
+          pacman -Syu --noconfirm "${deps[@]}"
+
+      - name: Configure and build headless Sunshine
+        run: |
+          set -euo pipefail
+          cmake \
+            -B build \
+            -G Ninja \
+            -S . \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_DOCS=OFF \
+            -DBUILD_TESTS=OFF \
+            -DBUILD_WERROR=OFF \
+            -DSUNSHINE_ENABLE_TRAY=OFF \
+            -DSUNSHINE_USE_STATIC_QT=OFF \
+            -DSUNSHINE_BUILD_WEBUI=OFF \
+            -DSUNSHINE_ASSETS_DIR=assets \
+            -DSUNSHINE_PUBLISHER_NAME="OpenBitFun" \
+            -DSUNSHINE_PUBLISHER_WEBSITE="https://github.com/bobleer/Sunshine" \
+            -DSUNSHINE_PUBLISHER_ISSUE_URL="https://github.com/bobleer/Sunshine/issues"
+          ninja -C build sunshine
+
+      - name: Stage, strip, verify linkage, and package slim Windows zip
+        env:
+          MATRIX_MSYSTEM: ${{ matrix.msystem }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage/Sunshine/assets out
+          cp build/sunshine.exe stage/Sunshine/sunshine.exe
+
+          if command -v llvm-strip >/dev/null 2>&1; then
+            llvm-strip -s stage/Sunshine/sunshine.exe
+          elif command -v strip >/dev/null 2>&1; then
+            strip -s stage/Sunshine/sunshine.exe
+          fi
+
+          # Copy required runtime DLLs (zlib1.dll, and minhook-detours DLL on ARM64).
+          cp "/${MATRIX_MSYSTEM}/bin/zlib1.dll" stage/Sunshine/
+          find build -maxdepth 4 -name 'minhook-detours*.dll' -exec cp {} stage/Sunshine/ \;
+          ./stage/Sunshine/sunshine.exe --version
+
+          # Copy common assets (excluding web/) and Windows assets (shaders, apps.json, desktop.png).
+          cp -r src_assets/common/assets/. stage/Sunshine/assets/
+          rm -rf stage/Sunshine/assets/web
+          cp -r src_assets/windows/assets/. stage/Sunshine/assets/
+
+          echo "=== Linked DLLs ==="
+          ldd stage/Sunshine/sunshine.exe
+          if ldd stage/Sunshine/sunshine.exe | grep -Ei 'Qt6|libicu'; then
+            echo "ERROR: unexpected Qt or ICU linkage!"
+            exit 1
+          fi
+          du -sh stage/Sunshine
+
+          ASSET="sunshine-${{ matrix.key }}.zip"
+          (cd stage && zip -9 -r "../out/${ASSET}" Sunshine)
+          (cd out && sha256sum "${ASSET}" > "${ASSET}.sha256")
+          ls -lh "out/${ASSET}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sunshine-${{ matrix.key }}
+          path: out/*
+
+  build-linux:
+    needs: resolve-tags
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - key: linux-x64
+            arch: x86_64
+            runner: ubuntu-22.04
+          - key: linux-arm64
+            arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      APP_ID: dev.lizardbyte.app.Sunshine
+      M_ARCH: ${{ matrix.arch }}
+      BRANCH: openbitfun
+      BUILD_VERSION: ${{ needs.resolve-tags.outputs.release_version }}
+      COMMIT: ${{ needs.resolve-tags.outputs.release_commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install headless Linux display/AppImage deps
+        run: |
+          set -euo pipefail
+          sudo add-apt-repository universe
+          sudo apt-get update
+          sudo apt-get install -y \
+            libdrm-dev \
+            libfuse2 \
+            libgl-dev \
+            libwayland-dev \
+            libx11-xcb-dev \
+            libxcb-dri3-dev \
+            libxfixes-dev \
+            libxtst-dev
+
+      - name: Build headless Sunshine (no Qt tray, no CUDA, no WebUI)
+        env:
+          SUNSHINE_EXTRA_CMAKE_ARGS: "-DSUNSHINE_ENABLE_TRAY=OFF -DSUNSHINE_BUILD_WEBUI=OFF -DBUILD_TESTS=OFF -DBUILD_DOCS=OFF -DBUILD_WERROR=OFF"
+          SUNSHINE_BUILD_TARGET: "sunshine"
+        run: |
+          set -euo pipefail
+          chmod +x ./scripts/linux_build.sh
+          ./scripts/linux_build.sh \
+            --publisher-name="OpenBitFun" \
+            --publisher-website="https://github.com/bobleer/Sunshine" \
+            --publisher-issue-url="https://github.com/bobleer/Sunshine/issues" \
+            --skip-cuda \
+            --skip-cleanup \
+            --skip-package \
+            --ubuntu-test-repo \
+            --appimage-build
+
+      - name: Strip and package slim AppImage (no Qt plugin)
         run: |
           set -euo pipefail
           mkdir -p out
-          TAG="${{ needs.resolve-tags.outputs.upstream_tag }}"
-          VER="${{ needs.resolve-tags.outputs.upstream_ver }}"
-          fetch_pair() {
-            local src="$1"
-            local dst="$2"
-            curl -fL --retry 3 -o "out/${dst}" \
-              "https://github.com/${UPSTREAM_REPO}/releases/download/${TAG}/${src}"
-            (cd out && sha256sum "${dst}" > "${dst}.sha256")
-          }
-          fetch_pair "Sunshine-Windows-AMD64-lite.zip" "sunshine-win32-x64.zip"
-          fetch_pair "Sunshine-Windows-ARM64-lite.zip" "sunshine-win32-arm64.zip"
-          fetch_pair "Sunshine_${VER}_x86_64.AppImage" "sunshine-linux-x64.AppImage"
-          fetch_pair "Sunshine_${VER}_aarch64.AppImage" "sunshine-linux-arm64.AppImage"
+          cd build
+          strip -s ./sunshine
+          DESTDIR=AppDir ninja install
+          rm -rf AppDir/usr/share/sunshine/web
+          cp -f ../packaging/linux/AppImage/AppRun ./AppDir/
+          chmod +x ./AppDir/AppRun
+
+          wget -q "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-${M_ARCH}.AppImage"
+          chmod +x "linuxdeploy-${M_ARCH}.AppImage"
+
+          "./linuxdeploy-${M_ARCH}.AppImage" \
+            --appdir ./AppDir \
+            --executable ./sunshine \
+            --exclude-library 'libva.so*' \
+            --exclude-library 'libva-*.so*' \
+            --icon-file "../sunshine.png" \
+            --desktop-file "./${APP_ID}.desktop" \
+            --output appimage
+
+          if ldd ./sunshine | grep -Ei 'libQt|libicu'; then
+            echo "ERROR: unexpected Qt or ICU linkage in headless Linux build!"
+            exit 1
+          fi
+
+          ASSET="sunshine-${{ matrix.key }}.AppImage"
+          mv Sunshine*.AppImage "../out/${ASSET}"
+          chmod +x "../out/${ASSET}"
+          (cd ../out && sha256sum "${ASSET}" > "${ASSET}.sha256")
+          ls -lh "../out/${ASSET}"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: sunshine-win-linux
+          name: sunshine-${{ matrix.key }}
           path: out/*
 
   publish-release:
-    needs: [resolve-tags, package-macos, package-windows-linux]
+    needs: [resolve-tags, build-macos, build-windows, build-linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -114,15 +350,16 @@ jobs:
           cd release-assets
           cat *.sha256 | sort > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          ls -lh
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.resolve-tags.outputs.release_tag }}
-          name: Sunshine ${{ needs.resolve-tags.outputs.release_tag }} (OpenBitFun Portable)
+          name: Sunshine ${{ needs.resolve-tags.outputs.release_tag }} (OpenBitFun Headless Slim)
           generate_release_notes: false
           body: |
-            Portable Sunshine host binaries packaged for OpenBitFun Remote Desktop (`GPL-3.0-only`).
-            Based on upstream `LizardByte/Sunshine` `${{ needs.resolve-tags.outputs.upstream_tag }}`.
+            Headless, tray-free, stripped Sunshine host binaries built from source for OpenBitFun Remote Desktop (`GPL-3.0-only`).
+            Built with `SUNSHINE_ENABLE_TRAY=OFF`, `SUNSHINE_BUILD_WEBUI=OFF`, `BUILD_TESTS=OFF`, `BUILD_DOCS=OFF` (zero Qt6/ICU/WebUI bloat).
           files: release-assets/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

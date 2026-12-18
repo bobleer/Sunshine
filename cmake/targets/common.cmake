@@ -50,6 +50,7 @@ else()
 endif()
 
 #WebUI build
+if(SUNSHINE_BUILD_WEBUI)
 find_program(NPM npm REQUIRED)
 
 if(WIN32)
@@ -101,6 +102,7 @@ add_custom_target(web-ui ALL
                 "SUNSHINE_LIBVIRTUALHID_ICON=${libvirtualhid_SOURCE_DIR}/libvirtualhid.svg"
                 ${NPM_COMMAND} "${NPM}" run build
         VERBATIM)
+endif()
 
 # docs
 if(BUILD_DOCS)

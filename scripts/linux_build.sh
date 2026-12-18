@@ -875,6 +875,13 @@ function run_step_cmake() {
     cmake_args+=("-DSUNSHINE_ENABLE_CUDA=OFF")
   fi
 
+  # Extra CMake overrides from CI/downstream callers
+  if [[ -n "${SUNSHINE_EXTRA_CMAKE_ARGS:-}" ]]; then
+    # shellcheck disable=SC2206
+    extra_args=(${SUNSHINE_EXTRA_CMAKE_ARGS})
+    cmake_args+=("${extra_args[@]}")
+  fi
+
   # Cmake stuff here
   mkdir -p "build"
   echo "cmake args:"
@@ -905,7 +912,11 @@ function run_step_build() {
   setup_nvm_environment
 
   # Build the project
-  ninja -C "build"
+  if [[ -n "${SUNSHINE_BUILD_TARGET:-}" ]]; then
+    ninja -C "build" "${SUNSHINE_BUILD_TARGET}"
+  else
+    ninja -C "build"
+  fi
   return 0
 }
 
